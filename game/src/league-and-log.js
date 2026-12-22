@@ -90,18 +90,81 @@
     return JSON.stringify(log, null, 2);
   }
 
-  // Import a duel log: parse, check the shape, and verify its hash so a
-  // tampered or truncated log is refused instead of replayed.
+  // Import a duel log: parse, then re-derive everything the engine
+  // would have produced -- orders from the seed, bid validity, winners,
+  // profit, capacity and score after every order, leg totals, match
+  // totals and the winner -- and refuse the log if any of it disagrees.
+  // The hash alone is not proof: anyone can recompute it over a forged
+  // log, so impossible contents are rejected even with a matching hash.
   function importDuelLog(text) {
     var log = JSON.parse(text);
-    if (!log || log.format !== "botarena-duel/1") throw new Error("Not a botarena-duel/1 log.");
-    if (!Array.isArray(log.orders) || log.orders.length !== 30) throw new Error("Log must hold exactly 30 orders.");
-    if (!Array.isArray(log.legs) || log.legs.length !== 2) throw new Error("Log must hold both legs.");
-    log.legs.forEach(function (leg) {
-      if (!Array.isArray(leg.rows) || leg.rows.length !== 30) throw new Error("Each leg must hold 30 order rows.");
+    function bad(msg) { throw new Error("Invalid duel log: " + msg); }
+    if (!log || typeof log !== "object" || log.format !== "botarena-duel/1") bad("not a botarena-duel/1 log.");
+    if (!Number.isInteger(log.seed)) bad("seed must be an integer.");
+    ["botA", "botB", "botAName", "botBName"].forEach(function (k) {
+      if (typeof log[k] !== "string" || !log[k]) bad(k + " must be a non-empty string.");
     });
+    if (log.seatPriority !== "seat 1 wins equal bids") bad("seatPriority does not match the rules.");
+    var orders = E().ordersFromSeed(log.seed);
+    if (JSON.stringify(log.orders) !== JSON.stringify(orders)) {
+      bad("orders do not match the orders seed " + log.seed + " deals.");
+    }
+    if (!Array.isArray(log.legs) || log.legs.length !== 2) bad("log must hold both legs.");
+    var seatBots = [[log.botA, log.botB], [log.botB, log.botA]];
+    log.legs.forEach(function (leg, li) {
+      if (!leg || typeof leg !== "object") bad("leg " + (li + 1) + " is missing.");
+      if (leg.leg !== li + 1) bad("leg " + (li + 1) + " is mislabelled.");
+      if (JSON.stringify(leg.seatBots) !== JSON.stringify(seatBots[li])) {
+        bad("leg " + (li + 1) + " seats are not the two bots" + (li ? " swapped" : "") + ".");
+      }
+      if (!Array.isArray(leg.rows) || leg.rows.length !== 30) bad("each leg must hold 30 order rows.");
+      var capacity = [E().START_CAPACITY, E().START_CAPACITY];
+      var score = [0, 0];
+      leg.rows.forEach(function (row, k) {
+        var order = orders[k];
+        var where = "leg " + (li + 1) + " order " + (k + 1);
+        if (!row || typeof row !== "object") bad(where + " row is missing.");
+        if (row.leg !== li + 1 || row.index !== order.index || row.size !== order.size ||
+            row.ceiling !== order.ceiling || row.cost !== order.cost) {
+          bad(where + " does not match the dealt order.");
+        }
+        if (!Array.isArray(row.bids) || row.bids.length !== 2 ||
+            row.bids.some(function (b) { return b !== null && !(typeof b === "number" && isFinite(b)); })) {
+          bad(where + " bids must be null or finite numbers.");
+        }
+        var checks = row.bids.map(function (bid, seat) { return E().validateBid(bid, order, capacity[seat]); });
+        if (JSON.stringify(row.valid) !== JSON.stringify(checks.map(function (c) { return c.valid; })) ||
+            JSON.stringify(row.reasons) !== JSON.stringify(checks.map(function (c) { return c.reason; }))) {
+          bad(where + " bid validity does not match the rules.");
+        }
+        var winnerSeat = null;
+        if (checks[0].valid && checks[1].valid) winnerSeat = row.bids[0] <= row.bids[1] ? 0 : 1;
+        else if (checks[0].valid) winnerSeat = 0;
+        else if (checks[1].valid) winnerSeat = 1;
+        var profit = winnerSeat === null ? 0 : row.bids[winnerSeat] - order.cost;
+        if (row.winnerSeat !== winnerSeat || row.profit !== profit) {
+          bad(where + " winner/profit does not match the bids.");
+        }
+        if (winnerSeat !== null) { capacity[winnerSeat] -= order.size; score[winnerSeat] += profit; }
+        if (JSON.stringify(row.capacityAfter) !== JSON.stringify(capacity) ||
+            JSON.stringify(row.scoreAfter) !== JSON.stringify(score)) {
+          bad(where + " capacity/score after the order is impossible.");
+        }
+      });
+      if (JSON.stringify(leg.score) !== JSON.stringify(score) ||
+          JSON.stringify(leg.capacityLeft) !== JSON.stringify(capacity)) {
+        bad("leg " + (li + 1) + " final score/capacity is impossible.");
+      }
+    });
+    var totalA = log.legs[0].score[0] + log.legs[1].score[1];
+    var totalB = log.legs[0].score[1] + log.legs[1].score[0];
+    if (log.totalA !== totalA || log.totalB !== totalB) bad("match totals do not match the legs.");
+    var winner = totalA > totalB ? "A" : totalB > totalA ? "B" : "draw";
+    if (log.winner !== winner) bad("winner does not match the totals.");
     var expected = E().hashDuelLog(log);
-    if (log.hash !== expected) throw new Error("Hash mismatch: log says " + log.hash + ", contents hash to " + expected + ".");
+    if (log.hash !== expected) {
+      throw new Error("Hash mismatch: log says " + log.hash + ", contents hash to " + expected + ".");
+    }
     return log;
   }
 
